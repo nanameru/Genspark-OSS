@@ -1,4 +1,5 @@
-import { anthropic } from "@ai-sdk/anthropic";
+import "dotenv/config";
+import { openai } from "@ai-sdk/openai";
 import { generateText, stepCountIs, tool, type ModelMessage } from "ai";
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
@@ -6,7 +7,7 @@ import { z } from "zod";
 
 const webSearch = tool({
   description:
-    "Search the web for up-to-date information. Use this whenever the user asks about current events, recent news, prices, real-time data, or anything that may have changed after your training cutoff.",
+    "Search the web with Brave Search for up-to-date information. Use this whenever the user asks about current events, recent news, prices, real-time data, or anything that may have changed after your training cutoff.",
   inputSchema: z.object({
     query: z.string().describe("The search query."),
     maxResults: z
@@ -18,48 +19,58 @@ const webSearch = tool({
       .describe("How many results to return."),
   }),
   execute: async ({ query, maxResults }) => {
-    const apiKey = process.env.TAVILY_API_KEY;
+    const apiKey = process.env.BRAVE_SEARCH_API_KEY;
     if (!apiKey) {
-      return { error: "TAVILY_API_KEY is not set in the environment." };
+      return { error: "BRAVE_SEARCH_API_KEY is not set in the environment." };
     }
 
-    const res = await fetch("https://api.tavily.com/search", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        api_key: apiKey,
-        query,
-        max_results: maxResults,
-        search_depth: "basic",
-        include_answer: true,
-      }),
+    const url = new URL("https://api.search.brave.com/res/v1/web/search");
+    url.searchParams.set("q", query);
+    url.searchParams.set("count", String(maxResults));
+
+    const res = await fetch(url, {
+      headers: {
+        Accept: "application/json",
+        "Accept-Encoding": "gzip",
+        "X-Subscription-Token": apiKey,
+      },
     });
 
     if (!res.ok) {
-      return { error: `Tavily request failed: ${res.status} ${await res.text()}` };
+      return {
+        error: `Brave Search request failed: ${res.status} ${await res.text()}`,
+      };
     }
 
     const data = (await res.json()) as {
-      answer?: string;
-      results: Array<{ title: string; url: string; content: string }>;
+      web?: {
+        results?: Array<{
+          title: string;
+          url: string;
+          description?: string;
+          age?: string;
+        }>;
+      };
     };
 
-    return {
-      answer: data.answer ?? null,
-      results: data.results.map((r) => ({
-        title: r.title,
-        url: r.url,
-        snippet: r.content,
-      })),
-    };
+    const results = (data.web?.results ?? []).slice(0, maxResults).map((r) => ({
+      title: r.title,
+      url: r.url,
+      snippet: r.description ?? "",
+      age: r.age ?? null,
+    }));
+
+    return { results };
   },
 });
 
 const SYSTEM_PROMPT = `You are a helpful research agent. When the user asks something that benefits from current information, call the \`webSearch\` tool. After gathering evidence, answer in the user's language. Always cite sources with markdown links like [title](url).`;
 
+const MODEL_ID = process.env.OPENAI_MODEL ?? "gpt-5.5";
+
 async function runAgent(messages: ModelMessage[]): Promise<string> {
   const result = await generateText({
-    model: anthropic("claude-sonnet-4-6"),
+    model: openai(MODEL_ID),
     system: SYSTEM_PROMPT,
     messages,
     tools: { webSearch },
@@ -77,18 +88,28 @@ async function runAgent(messages: ModelMessage[]): Promise<string> {
 }
 
 async function main() {
-  if (!process.env.ANTHROPIC_API_KEY) {
-    console.error("ANTHROPIC_API_KEY is not set. Copy .env.example to .env and fill it in.");
+  if (!process.env.OPENAI_API_KEY) {
+    console.error("OPENAI_API_KEY is not set. Copy .env.example to .env and fill it in.");
     process.exit(1);
   }
 
   const rl = createInterface({ input, output });
+  let closed = false;
+  rl.once("close", () => {
+    closed = true;
+  });
+
   const messages: ModelMessage[] = [];
 
-  console.log("Vercel AI SDK search agent. Type 'exit' to quit.\n");
+  console.log(`Vercel AI SDK search agent (model: ${MODEL_ID}). Type 'exit' to quit.\n`);
 
-  while (true) {
-    const userInput = (await rl.question("you> ")).trim();
+  while (!closed) {
+    let userInput: string;
+    try {
+      userInput = (await rl.question("you> ")).trim();
+    } catch {
+      break;
+    }
     if (!userInput) continue;
     if (userInput === "exit" || userInput === "quit") break;
 
